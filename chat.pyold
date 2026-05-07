@@ -1,0 +1,172 @@
+import httpx
+import json
+import re
+import logging
+from typing import Dict
+from config import settings
+
+logger = logging.getLogger(__name__)
+
+async def analyze_project_plan(message: str) -> Dict:
+    """
+    Step 1: AI pehle PLAN bataega - kon kon se files banegi
+    """
+    system_prompt = """You are a Senior Software Architect. User will tell you what project they want.
+
+Your job is to FIRST create a DETAILED PLAN. DO NOT write any code yet.
+
+Respond ONLY with a JSON object like this:
+{
+    "project_type": "web_app",
+    "description": "Brief description of the project",
+    "files": [
+        {
+            "name": "main.py",
+            "description": "Main application file with FastAPI server",
+            "language": "python",
+            "purpose": "main"
+        }
+    ],
+    "total_files": 3,
+    "estimated_time": "2 minutes",
+    "ready_to_generate": true
+}
+
+IMPORTANT: 
+- Give realistic file names with proper extensions
+- Include ALL necessary files (config, requirements, main, utils etc.)
+- Do NOT generate code, ONLY the plan
+- Respond ONLY with JSON, no other text
+- Files should be complete project structure"""
+
+    try:
+        if not settings.DEEPSEEK_API_KEY or "your_key" in settings.DEEPSEEK_API_KEY:
+            raise Exception("DeepSeek API key not configured")
+
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            response = await client.post(
+                settings.DEEPSEEK_API_URL,
+                headers={
+                    "Authorization": f"Bearer {settings.DEEPSEEK_API_KEY}",
+                    "Content-Type": "application/json"
+                },
+                json={
+                    "model": "deepseek-chat",
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": f"Project request: {message}"}
+                    ],
+                    "temperature": 0.3,
+                    "max_tokens": 2000
+                }
+            )
+
+            if response.status_code != 200:
+                error_text = response.text
+                raise Exception(f"API Error {response.status_code}: {error_text}")
+
+            result = response.json()
+            content = result["choices"][0]["message"]["content"]
+
+            # Extract JSON from response
+            json_match = re.search(r'\{.*\}', content, re.DOTALL)
+            if json_match:
+                plan = json.loads(json_match.group())
+                return plan
+            else:
+                # If no JSON, create a basic plan
+                return {
+                    "project_type": "project",
+                    "description": message,
+                    "files": [
+                        {"name": "main.py", "description": "Main application file", "language": "python", "purpose": "main"},
+                        {"name": "README.md", "description": "Project documentation", "language": "markdown", "purpose": "docs"}
+                    ],
+                    "total_files": 2,
+                    "estimated_time": "1 minute",
+                    "ready_to_generate": True
+                }
+
+    except Exception as e:
+        logger.error(f"Plan analysis error: {str(e)}")
+        raise Exception(f"Failed to analyze project: {str(e)}")
+
+
+async def generate_file_code(filename: str, description: str, project_context: str) -> str:
+    """
+    Step 2: Generate code for EACH file one by one
+    """
+    system_prompt = f"""You are an expert programmer. Generate production-ready, complete code for the file.
+
+Project Context: {project_context}
+
+File to generate: {filename}
+Purpose: {description}
+
+Requirements:
+- Complete, working, production-ready code
+- Proper error handling
+- Professional comments and docstrings
+- Follow best practices for the language
+- Include all necessary imports
+- Make it modular and reusable
+- Return ONLY the code, no explanations
+
+Format your response as:
+```language
+// code here
+```"""
+
+    try:
+        if not settings.DEEPSEEK_API_KEY or "your_key" in settings.DEEPSEEK_API_KEY:
+            raise Exception("DeepSeek API key not configured")
+
+        async with httpx.AsyncClient(timeout=90.0) as client:
+            response = await client.post(
+                settings.DEEPSEEK_API_URL,
+                headers={
+                    "Authorization": f"Bearer {settings.DEEPSEEK_API_KEY}",
+                    "Content-Type": "application/json"
+                },
+                json={
+                    "model": "deepseek-chat",
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": f"Generate complete code for file: {filename}\n\nDescription: {description}"}
+                    ],
+                    "temperature": 0.5,
+                    "max_tokens": 4000
+                }
+            )
+
+            if response.status_code != 200:
+                raise Exception(f"API Error: {response.status_code}")
+
+            result = response.json()
+            return result["choices"][0]["message"]["content"]
+
+    except Exception as e:
+        logger.error(f"Code generation error for {filename}: {str(e)}")
+        raise Exception(f"Failed to generate {filename}: {str(e)}")
+
+
+def extract_code_from_response(response: str) -> str:
+    """
+    Extract clean code from AI response
+    """
+    # Extract code between ``` markers
+    code_pattern = r'```(?:\w+)?\s*\n(.*?)\n```'
+    matches = re.findall(code_pattern, response, re.DOTALL)
+
+    if matches:
+        # Return the longest code block (usually the main one)
+        longest = max(matches, key=len)
+        return longest.strip()
+
+    # If no code blocks, check if response looks like code
+    code_indicators = ['def ', 'class ', 'import ', 'from ', 'function ', 'const ', 'let ']
+    if any(indicator in response for indicator in code_indicators):
+        return response.strip()
+
+    # Return as is
+    return response.strip()
